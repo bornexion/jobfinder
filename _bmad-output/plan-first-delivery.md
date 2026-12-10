@@ -2,7 +2,11 @@
 title: First delivery — account and resume profile
 type: feature
 created: '2026-12-09'
-status: in-progress
+status: built
+review: quick
+review_source: pinned
+lenses_ran:
+  - quick
 baseline_revision: 728d7c05050bf23074312373808bd14eb400137b
 route: full
 route_source: auto
@@ -49,11 +53,11 @@ Create the first end-to-end account and private profile: users register, sign in
 
 ## Tasks & Acceptance
 
-- [ ] `backend/` — implement FastAPI account, profile, PDF and official-resume operations with separation of domain, application and adapters; add meaningful API tests.
-- [ ] `frontend/` — build Angular registration/login and profile/resume screens with English and Spanish UI text.
-- [ ] `compose.yaml`, Dockerfiles and configuration — support local startup with persistent database and private file volumes.
-- [ ] `README.md` — document setup, verification, limitations, and data persistence in English and Spanish.
-- [ ] Verify isolation, upload validation, official selection, available tests, and startup as environment permits; report unverified scenarios.
+- [x] `backend/` — implement FastAPI account, profile, PDF and official-resume operations with separation of domain, application and adapters; add meaningful API tests.
+- [x] `frontend/` — build Angular registration/login and profile/resume screens with English and Spanish UI text.
+- [x] `compose.yaml`, Dockerfiles and configuration — support local startup with persistent database and private file volumes.
+- [x] `README.md` — document setup, verification, limitations, and data persistence in English and Spanish.
+- [x] Verify isolation, upload validation, official selection, available tests, and startup as environment permits; report unverified scenarios.
 
 ## Implementation Notes
 
@@ -68,10 +72,12 @@ Subsequent verification: Rancher Desktop with dockerd started the Compose servic
 - Medium — PDF validation: signature-only validation accepted unreadable files; fixed with parser-based validation and a malformed-PDF test.
 - Medium — HTTP 413: oversized requests rejected by nginx received a generic message; fixed with a localized size error.
 - Medium — account switching: a selected file survived logout; fixed by clearing the selection and input on logout.
+- Medium — selecting an official resume replaced unsaved profile fields with persisted values; fixed by updating only the official resume identifier.
+- Medium — a successful upload retained the file input value, preventing the same file from being selected again; fixed by clearing the input.
 
 ## Verification
 
-Run backend and frontend tests and builds using the scripts actually created. Run Compose and verify persistence if a container runtime is available; otherwise report the limitation without claiming runtime verification.
+On 2026-12-10, six backend tests, twelve Angular tests, and the Angular production build passed. The previously recorded Rancher persistence check was not repeated in this session; Docker access was unavailable inside the restricted environment.
 
 # Traducción al español
 
@@ -80,3 +86,5 @@ El objetivo es permitir que cada persona cree una cuenta, inicie sesión, manten
 El trabajo incluye backend FastAPI, frontend Angular, PostgreSQL, Docker Compose, pruebas relevantes y documentación bilingüe. La búsqueda, la IA, las ofertas guardadas, el intercambio y la migración quedan fuera de esta entrega. Se verificará el aislamiento entre usuarios y la persistencia, y se informará cualquier limitación del entorno.
 
 Verificación posterior: Rancher Desktop con dockerd inició los servicios de Compose. Un perfil y un PDF de prueba se conservaron tras recrear los contenedores manteniendo sus volúmenes. El PDF descargado coincidió byte por byte con el original.
+
+El 10 de diciembre de 2026 pasaron seis pruebas del backend, doce de Angular y la compilación de producción. Se corrigieron la pérdida de cambios sin guardar al elegir el CV oficial y la selección repetida de un mismo archivo. No se repitió la prueba de Rancher en esta sesión porque el entorno restringido no tenía acceso a Docker.

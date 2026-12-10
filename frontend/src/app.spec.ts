@@ -5,6 +5,30 @@ import { provideHttpClientTesting, HttpTestingController } from '@angular/common
 import { AppComponent } from './app';
 
 describe('AppComponent', () => {
+  it('preserves unsaved profile fields when selecting an official resume', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const app = TestBed.createComponent(AppComponent).componentInstance;
+    const http = TestBed.inject(HttpTestingController);
+    app.profile = {email: 'user@example.com', country: 'Unsaved', comments: 'Draft', instructions: 'New', official_resume_id: null};
+    app.selectOfficial(2);
+    http.expectOne('/api/resumes/2/official').flush({email: 'user@example.com', country: '', comments: '', instructions: '', official_resume_id: 2});
+    http.expectOne('/api/resumes').flush([]);
+    expect(app.profile).toEqual({email: 'user@example.com', country: 'Unsaved', comments: 'Draft', instructions: 'New', official_resume_id: 2});
+    http.verify();
+  });
+
+  it('clears the file input after a successful upload', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const app = TestBed.createComponent(AppComponent).componentInstance;
+    const http = TestBed.inject(HttpTestingController);
+    const input = document.createElement('input'); input.type = 'file';
+    const files = new DataTransfer(); files.items.add(new File(['pdf'], 'resume.pdf'));
+    input.files = files.files; app.fileInput = new ElementRef(input); app.selectedFile = files.files[0];
+    app.upload(); http.expectOne('/api/resumes').flush({}); http.expectOne('/api/resumes').flush([]);
+    expect(app.selectedFile).toBeNull(); expect(input.files?.length).toBe(0);
+    http.verify();
+  });
+
   it('ignores a previous account preview after sign out and sign in', () => {
     TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
     const app = TestBed.createComponent(AppComponent).componentInstance;
