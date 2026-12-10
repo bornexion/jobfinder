@@ -5,6 +5,82 @@ import { provideHttpClientTesting, HttpTestingController } from '@angular/common
 import { AppComponent } from './app';
 
 describe('AppComponent', () => {
+  it('offers bilingual retry recovery when another connection operation is busy', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const app = TestBed.createComponent(AppComponent).componentInstance;
+    const http = TestBed.inject(HttpTestingController);
+    app.connectionAction('status');
+    http.expectOne('/api/connections/chatgpt').flush({detail: 'connection_busy'}, {status: 409, statusText: 'Conflict'});
+    expect(app.error).toContain('Wait briefly and retry');
+    app.lang = 'es';
+    app.connection = {connected: true, identity_verified: true, plan_permission: true, pending: false, error: null, email: ''};
+    app.inferenceAction('models');
+    http.expectOne('/api/connections/chatgpt/models').flush({detail: 'connection_busy'}, {status: 409, statusText: 'Conflict'});
+    expect(app.inferenceError).toContain('Espera un momento y reintenta');
+    expect(app.inferenceBusy).toBeFalse();
+    http.verify();
+  });
+  it('loads and saves provider models and waits for the explicit completed test', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const fixture = TestBed.createComponent(AppComponent), app = fixture.componentInstance;
+    const http = TestBed.inject(HttpTestingController);
+    app.profile = {email: 'user@example.com', country: '', comments: '', instructions: '', official_resume_id: null};
+    app.connection = {connected: true, identity_verified: true, plan_permission: true, pending: false, error: null, email: ''};
+    fixture.detectChanges(); http.expectOne('/api/profile').flush({}, {status: 401, statusText: 'Unauthorized'});
+    http.expectNone('/api/connections/chatgpt/test');
+    app.inferenceAction('models');
+    http.expectOne('/api/connections/chatgpt/models').flush({models: [{slug: 'model-a', display_name: 'Model A'}], selected_model: 'model-a'});
+    expect(app.selectedModel).toBe('model-a');
+    app.inferenceAction('select', 'model-a');
+    const selection = http.expectOne('/api/connections/chatgpt/model');
+    expect(selection.request.body).toEqual({model: 'model-a'});
+    selection.flush({models: [{slug: 'model-a', display_name: 'Model A'}], selected_model: 'model-a'});
+    app.inferenceAction('test'); app.inferenceAction('test');
+    expect(app.inferenceCompleted).toBeFalse();
+    const test = http.expectOne('/api/connections/chatgpt/test');
+    expect(test.request.body).toEqual({});
+    test.flush({model: 'model-a', output: '<img src=x onerror=alert(1)>', completed: true});
+    fixture.detectChanges();
+    expect(app.inferenceCompleted).toBeTrue();
+    expect(fixture.nativeElement.querySelector('pre').textContent).toContain('<img');
+    expect(fixture.nativeElement.querySelector('pre img')).toBeNull();
+    expect(fixture.nativeElement.textContent).toContain('consumes account usage');
+    app.lang = 'es'; fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('consume uso de la cuenta');
+    app.inferenceAction('models');
+    expect(app.inferenceOutput).toBe('');
+    http.expectOne('/api/connections/chatgpt/models').flush({models: [], selected_model: null});
+    expect(app.modelsLoaded).toBeTrue(); expect(app.selectedModel).toBe('');
+    http.verify();
+  });
+
+  it('discards inference on logout, disconnect and model changes and sanitizes failure', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const app = TestBed.createComponent(AppComponent).componentInstance;
+    const http = TestBed.inject(HttpTestingController);
+    const connect = () => {app.connection = {connected: true, identity_verified: true, plan_permission: true, pending: false, error: null, email: ''}; app.selectedModel = 'a';};
+    connect(); app.inferenceAction('test'); const old = http.expectOne('/api/connections/chatgpt/test');
+    app.logout(); http.expectOne('/api/logout').flush({});
+    old.flush({model: 'a', output: 'old private', completed: true});
+    expect(app.inferenceOutput).toBe(''); expect(app.selectedModel).toBe('');
+    connect(); app.inferenceAction('test'); const disconnected = http.expectOne('/api/connections/chatgpt/test');
+    app.connectionAction('disconnect');
+    disconnected.flush({model: 'a', output: 'old private', completed: true});
+    http.expectOne('/api/connections/chatgpt').flush({connected: false});
+    expect(app.inferenceOutput).toBe(''); expect(app.models).toEqual([]);
+    connect(); app.inferenceAction('test');
+    http.expectOne('/api/connections/chatgpt/test').flush({model: 'a', output: 'partial', completed: false});
+    expect(app.inferenceCompleted).toBeFalse(); expect(app.inferenceOutput).toBe('');
+    app.lang = 'es'; app.inferenceAction('test');
+    http.expectOne('/api/connections/chatgpt/test').flush({detail: 'raw secret'}, {status: 502, statusText: 'Failure'});
+    expect(app.inferenceError).toContain('no se completó'); expect(app.inferenceError).not.toContain('raw secret');
+    app.inferenceCompleted = true; app.inferenceOutput = 'previous';
+    app.inferenceAction('select', 'b');
+    expect(app.inferenceCompleted).toBeFalse(); expect(app.inferenceOutput).toBe('');
+    http.expectOne('/api/connections/chatgpt/model').flush({models: [{slug: 'b', display_name: 'B'}], selected_model: 'b'});
+    expect(app.selectedModel).toBe('b');
+    http.verify();
+  });
   it('renders retryable renewal separately from authorization rejection in both languages', () => {
     TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
     const fixture = TestBed.createComponent(AppComponent);

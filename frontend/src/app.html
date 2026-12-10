@@ -16,6 +16,17 @@
     <p *ngIf="connectionNotice">{{t('Local credentials removed. Remote revocation was not confirmed; manage access in ChatGPT Settings.', 'Credenciales locales eliminadas. No se confirmó revocación remota; administra el acceso en la configuración de ChatGPT.')}}</p>
     <div class="actions"><button (click)="connectionAction('start')" [disabled]="connectionBusy">{{t('Continue with ChatGPT', 'Continuar con ChatGPT')}}</button><button class="secondary" (click)="connectionAction('status')" [disabled]="connectionBusy">{{t('Refresh connection status', 'Actualizar estado de conexión')}}</button><button class="secondary" (click)="connectionAction('refresh')" [disabled]="connectionBusy || !connection?.identity_verified">{{t('Renew access', 'Renovar acceso')}}</button><button class="secondary" (click)="connectionAction('disconnect')" [disabled]="connectionBusy">{{t('Disconnect', 'Desconectar')}}</button></div>
     <a *ngIf="authorizationUrl" [href]="authorizationUrl" target="_blank" rel="noopener noreferrer">{{t('Open ChatGPT consent if the browser did not open', 'Abrir consentimiento de ChatGPT si no se abrió el navegador')}}</a>
+    <div *ngIf="connection?.connected">
+      <h3>{{t('First inference check', 'Primera prueba de inferencia')}}</h3>
+      <p>{{t('An explicit test consumes account usage. It sends only “Say exactly: Hello, world!”; no profile or resume data. Catalog membership does not guarantee model access.', 'La prueba explícita consume uso de la cuenta. Solo envía “Say exactly: Hello, world!”; ningún dato del perfil ni CV. Aparecer en el catálogo no garantiza acceso al modelo.')}}</p>
+      <button class="secondary" (click)="inferenceAction('models')" [disabled]="inferenceBusy || connectionBusy">{{t('Load model catalog', 'Cargar catálogo de modelos')}}</button>
+      <p *ngIf="modelsLoaded && !models.length">{{t('No visible models are available for this account.', 'No hay modelos visibles disponibles para esta cuenta.')}}</p>
+      <label *ngIf="models.length">{{t('Model', 'Modelo')}}<select [ngModel]="selectedModel" (ngModelChange)="inferenceAction('select', $event)" [disabled]="inferenceBusy || connectionBusy"><option value="" disabled>{{t('Choose a model', 'Elige un modelo')}}</option><option *ngFor="let model of models" [value]="model.slug">{{model.display_name}}</option></select></label>
+      <button (click)="inferenceAction('test')" [disabled]="!selectedModel || inferenceBusy || connectionBusy">{{t('Send connection test (uses account usage)', 'Enviar prueba de conexión (consume uso de la cuenta)')}}</button>
+      <p *ngIf="inferenceBusy" role="status">{{t('Waiting for provider confirmation…', 'Esperando confirmación del proveedor…')}}</p>
+      <p *ngIf="inferenceError" role="alert">{{inferenceError}}</p>
+      <div *ngIf="inferenceCompleted" role="status"><p>{{t('Inference completed.', 'Inferencia completada.')}}</p><pre class="context-text">{{inferenceOutput}}</pre></div>
+    </div>
   </section>
   <section class="card"><h2>{{t('Search preferences', 'Preferencias de búsqueda')}}</h2><p>{{t('All filters are optional. Enter your own professional tags; no tags are extracted automatically.', 'Todos los filtros son opcionales. Escribe tus propias etiquetas profesionales; no se extraen automáticamente.')}}</p>
     <p *ngIf="preferencesLoading">{{t('Loading preferences…', 'Cargando preferencias…')}}</p><button *ngIf="!preferencesLoaded && !preferencesLoading" (click)="loadPreferences()">{{t('Retry loading preferences', 'Reintentar cargar preferencias')}}</button>

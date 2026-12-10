@@ -2,9 +2,11 @@ import { Component, ElementRef, OnInit, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { Observable } from 'rxjs';
 
 interface Profile { email: string; country: string; comments: string; instructions: string; official_resume_id: number | null; }
 interface Connection { connected: boolean; identity_verified: boolean; plan_permission: boolean; pending: boolean; error: string | null; email: string; }
+interface ModelCatalog { models: {slug: string; display_name: string}[]; selected_model: string | null; }
 interface Resume { id: number; filename: string; official: boolean; uploaded_at: string; }
 interface ContextResume { id: number; filename: string; role: 'official' | 'supporting'; status: 'available' | 'empty' | 'unavailable'; text: string; }
 interface Tag { type: 'tag'; value: string; }
@@ -27,11 +29,49 @@ export class AppComponent implements OnInit {
   authorizationUrl = '';
   connectionNotice = false;
   private connectionVersion = 0;
-  private clearConnection(): void { this.connectionVersion++; this.connection = null; this.connectionBusy = false; this.authorizationUrl = ''; this.connectionNotice = false; }
+  models: ModelCatalog['models'] = [];
+  selectedModel = ''; modelsLoaded = false; inferenceBusy = false;
+  inferenceOutput = ''; inferenceError = ''; inferenceCompleted = false;
+  private inferenceVersion = 0;
+  private clearInference(): void { this.inferenceVersion++; this.models = []; this.selectedModel = ''; this.modelsLoaded = false; this.inferenceBusy = false; this.inferenceOutput = ''; this.inferenceError = ''; this.inferenceCompleted = false; }
+  private clearConnection(): void { this.clearInference(); this.connectionVersion++; this.connection = null; this.connectionBusy = false; this.authorizationUrl = ''; this.connectionNotice = false; }
+  inferenceAction(action: 'models' | 'select' | 'test', model = ''): void {
+    if (this.inferenceBusy || this.connectionBusy || !this.connection?.connected) return;
+    const account = this.accountVersion, connection = this.connectionVersion, version = ++this.inferenceVersion;
+    this.inferenceBusy = true; this.inferenceOutput = ''; this.inferenceError = ''; this.inferenceCompleted = false;
+    const base = '/api/connections/chatgpt';
+    const request: Observable<ModelCatalog | {model: string; output: string; completed: boolean}> = action === 'models' ? this.http.get<ModelCatalog>(base + '/models') : action === 'select' ? this.http.put<ModelCatalog>(base + '/model', {model}) : this.http.post<{model: string; output: string; completed: boolean}>(base + '/test', {});
+    const current = () => account === this.accountVersion && connection === this.connectionVersion && version === this.inferenceVersion;
+    request.subscribe({next: result => {
+      if (!current()) return;
+      this.inferenceBusy = false;
+      if ('models' in result) { this.models = result.models; this.selectedModel = result.selected_model || ''; this.modelsLoaded = true; }
+      else if (result.completed === true && result.model === this.selectedModel) { this.inferenceOutput = result.output; this.inferenceCompleted = true; }
+      else this.inferenceError = this.t('The response did not complete. Retry the test.', 'La respuesta no se completó. Reintenta la prueba.');
+    }, error: (e: HttpErrorResponse) => {
+      if (!current()) return;
+      this.inferenceBusy = false;
+      const code = e.error?.detail;
+      const errors: Record<string, [string, string]> = {
+        authorization_required: ['Authorize ChatGPT again.', 'Vuelve a autorizar ChatGPT.'],
+        access_expired: ['Access expired. Use Renew access or authorize again.', 'El acceso venció. Usa Renovar acceso o vuelve a autorizar.'],
+        plan_permission_required: ['Authorize permission to use your ChatGPT plan.', 'Autoriza el permiso para usar tu plan de ChatGPT.'],
+        model_unavailable: ['Model unavailable. Reload the catalog.', 'Modelo no disponible. Recarga el catálogo.'],
+        model_required: ['Select an available model first.', 'Selecciona primero un modelo disponible.'],
+        usage_or_permission_denied: ['Account usage or permission denied. Check your ChatGPT settings and limits.', 'Uso o permiso de la cuenta rechazado. Revisa la configuración y los límites de ChatGPT.'],
+        test_in_progress: ['A test is already running. Wait before retrying.', 'Ya hay una prueba en curso. Espera antes de reintentar.'],
+        connection_busy: ['Another connection operation is running. Wait briefly and retry.', 'Otra operación de conexión está en curso. Espera un momento y reintenta.']
+      };
+      const message = errors[code] || ['The provider response did not complete. Check account usage and retry; saved authorization was retained.', 'La respuesta del proveedor no se completó. Revisa el uso de la cuenta y reintenta; se conservó la autorización guardada.'];
+      this.inferenceError = this.t(...message);
+      if (action === 'select') this.selectedModel = '';
+    }});
+  }
   openConsent(url: string): void { window.open(url, '_blank', 'noopener,noreferrer'); }
   connectionAction(action: 'status' | 'start' | 'disconnect' | 'refresh'): void {
     if (this.connectionBusy) return;
     const account = this.accountVersion, version = ++this.connectionVersion;
+    this.clearInference();
     this.connectionBusy = true; this.error = ''; this.message = ''; this.connectionNotice = false;
     const url = '/api/connections/chatgpt';
     const request = action === 'status' ? this.http.get<Connection>(url) : action === 'disconnect' ? this.http.delete<Connection>(url) : this.http.post<Connection & {authorization_url?: string}>(url + '/' + action, {});
@@ -44,9 +84,10 @@ export class AppComponent implements OnInit {
         this.authorizationUrl = consent; this.openConsent(consent);
         this.connection = null;
       } else { this.connection = result; this.authorizationUrl = ''; this.connectionNotice = action === 'disconnect'; }
-    }, error: () => {
+    }, error: (e: HttpErrorResponse) => {
       if (account !== this.accountVersion || version !== this.connectionVersion) return;
       this.connectionBusy = false;
+      if (e.error?.detail === 'connection_busy') { this.error = this.t('Another connection operation is running. Wait briefly and retry.', 'Otra operación de conexión está en curso. Espera un momento y reintenta.'); return; }
       this.error = this.t('ChatGPT connection failed. Check the local callback on port 1455 and retry authorization.', 'La conexión con ChatGPT falló. Revisa el retorno local en el puerto 1455 y vuelve a autorizar.');
     }});
   }

@@ -1,12 +1,12 @@
 """Local ChatGPT authorization. Credential payloads never leave this module."""
 
 import base64
+import codecs
 import hashlib
 import json
 import os
 import re
 import secrets
-import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -16,8 +16,9 @@ from urllib.parse import urlencode
 import httpx
 import jwt
 from cryptography.fernet import Fernet
-from filelock import FileLock
+from filelock import FileLock, Timeout
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from .models import ProviderConnection, User
 from .ports import PlanAuthorizationProvider
@@ -26,13 +27,93 @@ ISSUER = "https://auth.openai.com"
 RESOURCE = "https://api.openai.com/v1"
 SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 REQUIRED = {"resource.invoke", "chatgpt.tokens.use.direct"}
+TEST_PROMPT = "Say exactly: Hello, world!"
+MAX_STREAM_BYTES = 262144
+MAX_OUTPUT_CHARS = 4096
+RECORD_LOCK_TIMEOUT = 1
 
 
 class AuthorizationFailure(Exception):
     pass
 
 
+class ConnectionBusy(Exception):
+    pass
+
+
+class InferenceFailure(Exception):
+    def __init__(self, code="provider_unavailable"):
+        self.code = code
+
+
 class OpenAIPlanProvider:
+    def catalog(self, access_token: str) -> list[dict]:
+        deadline = time.monotonic() + 20
+        with httpx.Client(timeout=10, follow_redirects=False) as client:
+            with client.stream("GET", f"{RESOURCE}/models", headers={"Authorization": f"Bearer {access_token}"}) as response:
+                response.raise_for_status()
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > MAX_STREAM_BYTES or time.monotonic() > deadline:
+                        raise InferenceFailure("invalid_provider_data")
+        models = json.loads(raw)["models"]
+        if not isinstance(models, list):
+            raise InferenceFailure("invalid_provider_data")
+        visible = []
+        for model in models:
+            if not isinstance(model, dict):
+                raise InferenceFailure("invalid_provider_data")
+            if model.get("visibility") != "list":
+                continue
+            if any(not isinstance(model.get(key), str) or not model[key].strip() or len(model[key]) > 200 for key in ("slug", "display_name")):
+                raise InferenceFailure("invalid_provider_data")
+            if any(item["slug"] == model["slug"] for item in visible):
+                raise InferenceFailure("invalid_provider_data")
+            visible.append({key: model[key] for key in ("slug", "display_name")})
+        return visible
+
+    def test_inference(self, access_token: str, model: str) -> str:
+        deadline = time.monotonic() + 45
+        output, buffer, size = "", "", 0
+        event_data = []
+        decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        with httpx.Client(timeout=10, follow_redirects=False) as client:
+            with client.stream("POST", f"{RESOURCE}/responses", headers={"Authorization": f"Bearer {access_token}"},
+                               json={"model": model, "input": [{"role": "user", "content": TEST_PROMPT}], "store": False, "stream": True}) as response:
+                response.raise_for_status()
+                if "text/event-stream" not in response.headers.get("content-type", ""):
+                    raise InferenceFailure("invalid_provider_data")
+                # Parse SSE at blank lines, including multi-line data and CRLF framing.
+                for chunk in response.iter_bytes():
+                    size += len(chunk)
+                    if size > MAX_STREAM_BYTES or time.monotonic() > deadline:
+                        raise InferenceFailure("response_limit")
+                    buffer += decoder.decode(chunk)
+                    while "\n" in buffer:
+                        line, buffer = buffer.split("\n", 1)
+                        line = line.removesuffix("\r")
+                        if line.startswith("data:"):
+                            event_data.append(line[5:].lstrip(" "))
+                        elif not line and event_data:
+                            event = json.loads("\n".join(event_data)); event_data.clear()
+                            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                                raise InferenceFailure("invalid_provider_data")
+                            kind = event["type"]
+                            if kind in ("response.failed", "response.incomplete", "error"):
+                                raise InferenceFailure("inference_failed")
+                            if kind == "response.output_text.delta":
+                                if not isinstance(event.get("delta"), str):
+                                    raise InferenceFailure("invalid_provider_data")
+                                output += event["delta"]
+                                if len(output) > MAX_OUTPUT_CHARS:
+                                    raise InferenceFailure("response_limit")
+                            if kind == "response.completed":
+                                if not output.strip() or not isinstance(event.get("response"), dict) or event["response"].get("status") != "completed":
+                                    raise InferenceFailure("invalid_provider_data")
+                                return output
+        raise InferenceFailure("stream_interrupted")
+
     def exchange(self, fields: dict) -> dict:
         with httpx.Client(timeout=20, follow_redirects=False) as client:
             response = client.post(f"{ISSUER}/api/accounts/oauth/token", data=fields)
@@ -70,12 +151,11 @@ class ChatGPTConnections:
         self.sessions = sessions
         self.directory = Path(directory)
         self.provider = provider or OpenAIPlanProvider()
-        self.lock = threading.RLock()
 
     def _vault(self):
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.directory / "installation.json"
-        with FileLock(str(self.directory / "installation.lock")):
+        with FileLock(str(self.directory / "installation.lock"), timeout=RECORD_LOCK_TIMEOUT):
             if not path.exists():
                 data = {"key": Fernet.generate_key().decode(), "host_id": f"urn:uuid:{uuid.uuid4()}"}
                 temporary = self.directory / f"{uuid.uuid4()}.tmp"
@@ -93,22 +173,31 @@ class ChatGPTConnections:
         # User row exists before a connection does. Lock it across refresh, callback,
         # start and disconnect, including across API/callback worker processes.
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with self.lock, FileLock(str(self.directory / f"user-{user_id}.lock")), self.sessions() as db:
-            if not db.scalar(select(User).where(User.id == user_id).with_for_update()):
-                raise AuthorizationFailure()
-            record = db.get(ProviderConnection, user_id)
-            cipher, host_id = self._vault()
-            data = json.loads(cipher.decrypt(record.protected_data.encode())) if record else {}
-            yield data, host_id
-            encrypted = cipher.encrypt(json.dumps(data).encode()).decode()
-            if record:
-                record.protected_data = encrypted
-            else:
-                db.add(ProviderConnection(user_id=user_id, protected_data=encrypted))
-            db.commit()
+        try:
+            with FileLock(str(self.directory / f"user-{user_id}.lock"), timeout=RECORD_LOCK_TIMEOUT), self.sessions() as db:
+                if not db.scalar(select(User).where(User.id == user_id).with_for_update(nowait=True)):
+                    raise AuthorizationFailure()
+                record = db.get(ProviderConnection, user_id)
+                cipher, host_id = self._vault()
+                data = json.loads(cipher.decrypt(record.protected_data.encode())) if record else {}
+                yield data, host_id
+                encrypted = cipher.encrypt(json.dumps(data).encode()).decode()
+                if record:
+                    record.protected_data = encrypted
+                else:
+                    db.add(ProviderConnection(user_id=user_id, protected_data=encrypted))
+                db.commit()
+        except Timeout:
+            raise ConnectionBusy() from None
+        except OperationalError as error:
+            if getattr(error.orig, "sqlstate", None) == "55P03" or getattr(error.orig, "sqlite_errorcode", None) in (5, 6):
+                raise ConnectionBusy() from None
+            raise
 
     def start(self, user_id):
         with self._record(user_id) as (data, host_id):
+            if data.get("access_token") and data.get("error") == "reauthorization_required":
+                data["access_rejected"] = True
             verifier = secrets.token_urlsafe(48)
             state = f"{user_id}.{secrets.token_urlsafe(32)}"
             pending = {"state": state, "nonce": secrets.token_urlsafe(32), "verifier": verifier,
@@ -169,6 +258,7 @@ class ChatGPTConnections:
                     "redirect_uri": pending["redirect_uri"], "resource": RESOURCE})
                 validated = self._tokens(tokens, client_id, pending["nonce"], pending["subject"])
                 data.update(validated)
+                data.pop("access_rejected", None)
                 data.pop("issued_client_id", None)
                 data.pop("error", None)
                 success = True
@@ -183,7 +273,7 @@ class ChatGPTConnections:
             if data.get("pending") and data["pending"]["expires"] < time.time():
                 data.pop("pending")
                 data["error"] = "authorization_expired"
-            connected = bool(data.get("access_token")) and data.get("expires", 0) > time.time()
+            connected = bool(data.get("access_token")) and data.get("expires", 0) > time.time() and not data.get("access_rejected") and data.get("error") != "reauthorization_required"
             return {"connected": connected and REQUIRED.issubset(data.get("scopes", [])),
                     "identity_verified": bool(data.get("subject")),
                     "plan_permission": bool(data.get("access_token")) and REQUIRED.issubset(data.get("scopes", [])),
@@ -202,6 +292,7 @@ class ChatGPTConnections:
                 claims = {"sub": data["subject"], "email": data["email"]} if tokens["id_token"] == data["id_token"] else None
                 validated = self._tokens(tokens, data["client_id"], None, data["subject"], data, claims)
                 data.update(validated)
+                data.pop("access_rejected", None)
                 data.pop("error", None)
             except Exception as error:
                 rejected = isinstance(error, (AuthorizationFailure, jwt.PyJWTError))
@@ -225,5 +316,67 @@ class ChatGPTConnections:
     def disconnect(self, user_id):
         with self._record(user_id) as (data, _):
             # Retain validated account/client mapping for later reauthorization.
-            for key in ("access_token", "refresh_token", "id_token", "pending", "error"):
+            for key in ("access_token", "refresh_token", "id_token", "pending", "error", "selected_model", "access_rejected"):
                 data.pop(key, None)
+
+    def _usable(self, data):
+        if not data.get("access_token") or data.get("access_rejected") or data.get("error") == "reauthorization_required":
+            raise InferenceFailure("authorization_required")
+        if not REQUIRED.issubset(data.get("scopes", [])):
+            raise InferenceFailure("plan_permission_required")
+        if data.get("expires", 0) <= time.time():
+            raise InferenceFailure("access_expired")
+
+    def _operation(self, user_id, operation, model=None):
+        failure = None
+        result = None
+        with self._record(user_id) as (data, _):
+            try:
+                self._usable(data)
+                models = self.provider.catalog(data["access_token"])
+                available = {item["slug"] for item in models}
+                if data.get("selected_model") not in available:
+                    data.pop("selected_model", None)
+                if operation == "select":
+                    if model not in available:
+                        raise InferenceFailure("model_unavailable")
+                    data["selected_model"] = model
+                if operation == "test":
+                    selected = data.get("selected_model")
+                    if not selected:
+                        raise InferenceFailure("model_required")
+                    self._usable(data)
+                    result = {"model": selected, "output": self.provider.test_inference(data["access_token"], selected), "completed": True}
+                else:
+                    result = {"models": models, "selected_model": data.get("selected_model")}
+            except InferenceFailure as error:
+                failure = error
+            except httpx.HTTPStatusError as error:
+                code = "authorization_required" if error.response.status_code == 401 else "usage_or_permission_denied" if error.response.status_code in (403, 429) else "provider_unavailable"
+                if error.response.status_code == 401:
+                    data["access_rejected"] = True
+                    data["error"] = "reauthorization_required"
+                failure = InferenceFailure(code)
+            except httpx.TimeoutException:
+                failure = InferenceFailure("request_timeout")
+            except httpx.HTTPError:
+                failure = InferenceFailure("provider_unavailable")
+            except Exception:
+                failure = InferenceFailure("invalid_provider_data")
+        if failure:
+            raise failure
+        return result
+
+    def catalog(self, user_id):
+        return self._operation(user_id, "catalog")
+
+    def select_model(self, user_id, model):
+        return self._operation(user_id, "select", model)
+
+    def test(self, user_id):
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            with FileLock(str(self.directory / f"inference-{user_id}.lock"), timeout=0):
+                return self._operation(user_id, "test")
+        except Timeout:
+            raise InferenceFailure("test_in_progress") from None

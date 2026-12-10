@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import Cookie, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
-from fastapi.responses import Response as RawResponse
+from fastapi.responses import JSONResponse, Response as RawResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import IntegrityError
@@ -16,7 +16,7 @@ from .adapters import LocalFileStore
 from .application import extract_resume_text, hash_password, store_pdf, verify_password
 from .domain import InvalidPdf, MAX_PDF_BYTES
 from .models import Base, Resume, SearchPreferences, Session, User
-from .chatgpt import AuthorizationFailure, ChatGPTConnections
+from .chatgpt import AuthorizationFailure, ChatGPTConnections, ConnectionBusy, InferenceFailure
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./jobfinder.db")
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
@@ -26,6 +26,43 @@ Base.metadata.create_all(engine)
 app = FastAPI()
 callback_app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 connections = ChatGPTConnections(SessionLocal, os.getenv("PROVIDER_SECRET_DIR", "./provider-secrets"))
+
+
+@app.exception_handler(ConnectionBusy)
+async def connection_busy(request: Request, error: ConnectionBusy):
+    return JSONResponse({"detail": "connection_busy"}, status_code=409,
+                        headers={"Retry-After": "1", "Cache-Control": "private, no-store"})
+
+
+@callback_app.exception_handler(ConnectionBusy)
+async def callback_busy(request: Request, error: ConnectionBusy):
+    return RawResponse("Connection busy. Wait briefly, then reload this callback page to retry. / Conexión ocupada. Espera un momento y recarga esta página de retorno para reintentar.",
+                       status_code=409, media_type="text/plain", headers={"Retry-After": "1", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'none'"})
+
+
+@app.middleware("http")
+async def private_connection_responses(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/connections/"):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+class ModelSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: str = Field(min_length=1, max_length=200)
+
+
+class ConnectionTest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def inference_operation(operation):
+    try:
+        return operation()
+    except InferenceFailure as error:
+        status = 409 if error.code in ("authorization_required", "plan_permission_required", "access_expired", "model_required", "model_unavailable", "test_in_progress") else 502
+        raise HTTPException(status, error.code) from None
 
 
 def db_session():
@@ -42,6 +79,21 @@ def current_user(session: str | None = Cookie(default=None), db: DbSession = Dep
     if not user:
         raise HTTPException(401, "Authentication required")
     return user
+
+
+@app.get("/api/connections/chatgpt/models")
+def chatgpt_models(user: User = Depends(current_user)):
+    return inference_operation(lambda: connections.catalog(user.id))
+
+
+@app.put("/api/connections/chatgpt/model")
+def select_chatgpt_model(selection: ModelSelection, user: User = Depends(current_user)):
+    return inference_operation(lambda: connections.select_model(user.id, selection.model))
+
+
+@app.post("/api/connections/chatgpt/test")
+def test_chatgpt(body: ConnectionTest, user: User = Depends(current_user)):
+    return inference_operation(lambda: connections.test(user.id))
 
 
 @app.get("/api/connections/chatgpt")
