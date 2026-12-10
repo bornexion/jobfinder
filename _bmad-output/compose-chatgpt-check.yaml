@@ -1,0 +1,5 @@
+# Isolated verification only. / Solo para verificación aislada.
+services:
+  backend:
+    ports:
+      - "127.0.0.1:18081:8000"

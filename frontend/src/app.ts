@@ -4,6 +4,7 @@ import { FormsModule } from '@angular/forms';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 
 interface Profile { email: string; country: string; comments: string; instructions: string; official_resume_id: number | null; }
+interface Connection { connected: boolean; identity_verified: boolean; plan_permission: boolean; pending: boolean; error: string | null; email: string; }
 interface Resume { id: number; filename: string; official: boolean; uploaded_at: string; }
 interface ContextResume { id: number; filename: string; role: 'official' | 'supporting'; status: 'available' | 'empty' | 'unavailable'; text: string; }
 interface Tag { type: 'tag'; value: string; }
@@ -21,6 +22,34 @@ export class AppComponent implements OnInit {
   preferences: Preferences = emptyPreferences();
   preferencesLoading = false; preferencesSaving = false; preferencesLoaded = false; authPending = false;
   private accountVersion = 0;
+  connection: Connection | null = null;
+  connectionBusy = false;
+  authorizationUrl = '';
+  connectionNotice = false;
+  private connectionVersion = 0;
+  private clearConnection(): void { this.connectionVersion++; this.connection = null; this.connectionBusy = false; this.authorizationUrl = ''; this.connectionNotice = false; }
+  openConsent(url: string): void { window.open(url, '_blank', 'noopener,noreferrer'); }
+  connectionAction(action: 'status' | 'start' | 'disconnect' | 'refresh'): void {
+    if (this.connectionBusy) return;
+    const account = this.accountVersion, version = ++this.connectionVersion;
+    this.connectionBusy = true; this.error = ''; this.message = ''; this.connectionNotice = false;
+    const url = '/api/connections/chatgpt';
+    const request = action === 'status' ? this.http.get<Connection>(url) : action === 'disconnect' ? this.http.delete<Connection>(url) : this.http.post<Connection & {authorization_url?: string}>(url + '/' + action, {});
+    request.subscribe({next: result => {
+      if (account !== this.accountVersion || version !== this.connectionVersion) return;
+      this.connectionBusy = false;
+      if (action === 'start') {
+        const consent = (result as Connection & {authorization_url?: string}).authorization_url || '';
+        if (!consent.startsWith('https://auth.openai.com/api/accounts/authorize?')) { this.error = this.t('Invalid authorization address.', 'Dirección de autorización inválida.'); return; }
+        this.authorizationUrl = consent; this.openConsent(consent);
+        this.connection = null;
+      } else { this.connection = result; this.authorizationUrl = ''; this.connectionNotice = action === 'disconnect'; }
+    }, error: () => {
+      if (account !== this.accountVersion || version !== this.connectionVersion) return;
+      this.connectionBusy = false;
+      this.error = this.t('ChatGPT connection failed. Check the local callback on port 1455 and retry authorization.', 'La conexión con ChatGPT falló. Revisa el retorno local en el puerto 1455 y vuelve a autorizar.');
+    }});
+  }
   searchContext: SearchContext | null = null;
   contextLoading = false;
   private contextVersion = 0;
@@ -36,8 +65,8 @@ export class AppComponent implements OnInit {
     this.error = this.lang === 'es' ? (translations[detail] || 'No se pudo completar la operación. Revisa los datos e inténtalo de nuevo.') : (detail || 'The request failed. Check your input and try again.'); this.message = '';
   }
   register(): void { const version = this.accountVersion; this.http.post('/api/register', {email: this.email, password: this.password}).subscribe({next: () => {if (version !== this.accountVersion) return; this.error = ''; this.message = this.t('Account created. Please sign in.', 'Cuenta creada. Inicia sesión.');}, error: e => {if (version === this.accountVersion) this.fail(e);}}); }
-  login(): void { if (this.authPending) return; const version = ++this.accountVersion; this.authPending = true; this.invalidateContext(); this.http.post<Profile>('/api/login', {email: this.email, password: this.password}).subscribe({next: p => {if (version !== this.accountVersion) return; this.authPending = false; this.invalidateContext(); this.profile = p; this.password = ''; this.error = ''; this.message = ''; this.loadResumes(); this.loadPreferences();}, error: e => {if (version === this.accountVersion) {this.authPending = false; this.fail(e);}}}); }
-  logout(): void { if (this.authPending) return; const version = ++this.accountVersion; this.authPending = true; this.preferences = emptyPreferences(); this.preferencesLoading = false; this.preferencesSaving = false; this.preferencesLoaded = false; this.invalidateContext(); this.selectedFile = null; if (this.fileInput) this.fileInput.nativeElement.value = ''; this.profile = null; this.resumes = []; this.message = ''; this.http.post('/api/logout', {}).subscribe({next: () => {if (version === this.accountVersion) this.authPending = false;}, error: e => {if (version === this.accountVersion) {this.authPending = false; this.fail(e);}}}); }
+  login(): void { if (this.authPending) return; this.clearConnection(); const version = ++this.accountVersion; this.authPending = true; this.invalidateContext(); this.http.post<Profile>('/api/login', {email: this.email, password: this.password}).subscribe({next: p => {if (version !== this.accountVersion) return; this.authPending = false; this.invalidateContext(); this.profile = p; this.password = ''; this.error = ''; this.message = ''; this.loadResumes(); this.loadPreferences();}, error: e => {if (version === this.accountVersion) {this.authPending = false; this.fail(e);}}}); }
+  logout(): void { if (this.authPending) return; this.clearConnection(); const version = ++this.accountVersion; this.authPending = true; this.preferences = emptyPreferences(); this.preferencesLoading = false; this.preferencesSaving = false; this.preferencesLoaded = false; this.invalidateContext(); this.selectedFile = null; if (this.fileInput) this.fileInput.nativeElement.value = ''; this.profile = null; this.resumes = []; this.message = ''; this.http.post('/api/logout', {}).subscribe({next: () => {if (version === this.accountVersion) this.authPending = false;}, error: e => {if (version === this.accountVersion) {this.authPending = false; this.fail(e);}}}); }
   loadPreferences(): void { if (this.preferencesLoading || this.preferencesSaving || this.preferencesLoaded) return; const version = this.accountVersion; this.preferencesLoading = true; this.http.get<Preferences>('/api/search-preferences').subscribe({next: p => {if (version === this.accountVersion) {this.preferences = p; this.preferencesLoading = false; this.preferencesLoaded = true;}}, error: e => {if (version === this.accountVersion) {this.preferencesLoading = false; this.fail(e);}}}); }
   savePreferences(): void {
     if (!this.preferencesLoaded || this.preferencesLoading || this.preferencesSaving) return;

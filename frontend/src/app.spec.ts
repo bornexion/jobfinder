@@ -5,6 +5,66 @@ import { provideHttpClientTesting, HttpTestingController } from '@angular/common
 import { AppComponent } from './app';
 
 describe('AppComponent', () => {
+  it('renders retryable renewal separately from authorization rejection in both languages', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance;
+    app.profile = {email: 'user@example.com', country: '', comments: '', instructions: '', official_resume_id: null};
+    app.connection = {connected: true, identity_verified: true, plan_permission: true, pending: false, error: 'refresh_retryable', email: 'account@example.com'};
+    fixture.detectChanges();
+    TestBed.inject(HttpTestingController).expectOne('/api/profile').flush({}, {status: 401, statusText: 'Unauthorized'});
+    expect(fixture.nativeElement.textContent).toContain('try Renew access again later');
+    expect(fixture.nativeElement.textContent).not.toContain('Start a fresh authorization attempt');
+    app.connection.connected = false; fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Retry renewal later');
+    expect(fixture.nativeElement.textContent).not.toContain('authorization required');
+    app.lang = 'es'; fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Se conservó tu autorización guardada');
+    expect(fixture.nativeElement.textContent).not.toContain('Inicia una nueva autorización');
+    app.connection.error = 'reauthorization_required'; fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Inicia una nueva autorización');
+    app.lang = 'en'; fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Start a fresh authorization attempt');
+    TestBed.inject(HttpTestingController).verify();
+  });
+  it('opens official consent without treating a started attempt as connected', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const app = TestBed.createComponent(AppComponent).componentInstance;
+    const http = TestBed.inject(HttpTestingController);
+    const open = spyOn(app, 'openConsent');
+    app.connectionAction('start'); app.connectionAction('start');
+    http.expectOne('/api/connections/chatgpt/start').flush({authorization_url: 'https://auth.openai.com/api/accounts/authorize?state=test'});
+    expect(open).toHaveBeenCalled(); expect(app.connection).toBeNull();
+    app.connectionAction('status');
+    http.expectOne('/api/connections/chatgpt').flush({connected: false, identity_verified: true, plan_permission: false, pending: false, error: null, email: 'account@example.com'});
+    expect(app.connection?.plan_permission).toBeFalse(); expect(app.connection?.connected).toBeFalse();
+    app.connectionAction('disconnect');
+    http.expectOne('/api/connections/chatgpt').flush({connected: false, identity_verified: true, plan_permission: false, pending: false, error: null, email: 'account@example.com'});
+    expect(app.connectionNotice).toBeTrue(); expect(app.authorizationUrl).toBe('');
+    http.verify();
+  });
+
+  it('ignores consent and status results after account changes and shows bilingual failures', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const app = TestBed.createComponent(AppComponent).componentInstance;
+    const http = TestBed.inject(HttpTestingController);
+    const open = spyOn(app, 'openConsent');
+    app.connectionAction('start'); const consent = http.expectOne('/api/connections/chatgpt/start');
+    app.logout(); http.expectOne('/api/logout').flush({});
+    consent.flush({authorization_url: 'https://auth.openai.com/api/accounts/authorize?state=old'});
+    expect(open).not.toHaveBeenCalled(); expect(app.authorizationUrl).toBe('');
+    app.connectionAction('status'); const status = http.expectOne('/api/connections/chatgpt');
+    app.logout(); http.expectOne('/api/logout').flush({});
+    status.flush({connected: true, email: 'old@example.com'});
+    expect(app.connection).toBeNull();
+    app.lang = 'es'; app.connectionAction('start');
+    http.expectOne('/api/connections/chatgpt/start').flush({}, {status: 503, statusText: 'Unavailable'});
+    expect(app.error).toContain('puerto 1455'); expect(app.connectionBusy).toBeFalse();
+    app.lang = 'en'; app.connectionAction('start');
+    http.expectOne('/api/connections/chatgpt/start').flush({authorization_url: 'https://evil.invalid/'});
+    expect(app.error).toContain('Invalid authorization'); expect(open).not.toHaveBeenCalled();
+    http.verify();
+  });
   it('preserves unsaved profile fields when selecting an official resume', () => {
     TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
     const app = TestBed.createComponent(AppComponent).componentInstance;

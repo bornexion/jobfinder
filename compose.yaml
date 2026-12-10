@@ -17,11 +17,36 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://jobfinder:${POSTGRES_PASSWORD:-local-development-only}@db:5432/jobfinder
       RESUME_DIR: /data/resumes
+      PROVIDER_SECRET_DIR: /provider-secrets
+      CALLBACK_INTERNAL_URL: http://chatgpt-callback:1455
     volumes:
       - resume_data:/data
+      - provider_secrets:/provider-secrets
     depends_on:
       db:
         condition: service_healthy
+      chatgpt-callback:
+        condition: service_healthy
+  chatgpt-callback:
+    build: ./backend
+    command: ["uvicorn", "app.main:callback_app", "--host", "0.0.0.0", "--port", "1455", "--no-access-log"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://jobfinder:${POSTGRES_PASSWORD:-local-development-only}@db:5432/jobfinder
+      RESUME_DIR: /data/resumes
+      PROVIDER_SECRET_DIR: /provider-secrets
+    ports:
+      - "127.0.0.1:1455:1455"
+    volumes:
+      - resume_data:/data
+      - provider_secrets:/provider-secrets
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:1455/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
   frontend:
     build: ./frontend
     ports:
@@ -31,3 +56,4 @@ services:
 volumes:
   postgres_data:
   resume_data:
+  provider_secrets:

@@ -41,3 +41,9 @@ class SearchPreferences(Base):
     __tablename__ = "search_preferences"
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     data: Mapped[str] = mapped_column(Text)
+
+
+class ProviderConnection(Base):
+    __tablename__ = "provider_connections"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    protected_data: Mapped[str] = mapped_column(Text)

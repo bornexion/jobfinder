@@ -4,6 +4,7 @@ backend/**/__pycache__/
 backend/.pytest_cache/
 backend/*.db
 backend/resumes/
+**/provider-secrets/
 frontend/node_modules/
 frontend/dist/
 frontend/.angular/

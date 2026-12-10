@@ -19,6 +19,7 @@ PDF = pdf_bytes.getvalue()
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'test.db').as_posix()}")
     monkeypatch.setenv("RESUME_DIR", str(tmp_path / "resumes"))
+    monkeypatch.setenv("PROVIDER_SECRET_DIR", str(tmp_path / "provider-secrets"))
     sys.modules.pop("app.main", None)
     module = importlib.import_module("app.main")
     with TestClient(module.app) as client:

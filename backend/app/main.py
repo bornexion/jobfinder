@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Cookie, Depends, FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import Cookie, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import Response as RawResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from sqlalchemy import create_engine, select
@@ -16,6 +16,7 @@ from .adapters import LocalFileStore
 from .application import extract_resume_text, hash_password, store_pdf, verify_password
 from .domain import InvalidPdf, MAX_PDF_BYTES
 from .models import Base, Resume, SearchPreferences, Session, User
+from .chatgpt import AuthorizationFailure, ChatGPTConnections
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./jobfinder.db")
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
@@ -23,6 +24,8 @@ SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 store = LocalFileStore(os.getenv("RESUME_DIR", "./resumes"))
 Base.metadata.create_all(engine)
 app = FastAPI()
+callback_app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+connections = ChatGPTConnections(SessionLocal, os.getenv("PROVIDER_SECRET_DIR", "./provider-secrets"))
 
 
 def db_session():
@@ -39,6 +42,61 @@ def current_user(session: str | None = Cookie(default=None), db: DbSession = Dep
     if not user:
         raise HTTPException(401, "Authentication required")
     return user
+
+
+@app.get("/api/connections/chatgpt")
+def chatgpt_status(response: Response, user: User = Depends(current_user)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return connections.status(user.id)
+
+
+@app.post("/api/connections/chatgpt/start")
+def start_chatgpt(response: Response, user: User = Depends(current_user)):
+    import httpx
+    try:
+        # The callback must be listening before an authorization URL is issued.
+        health = httpx.get(os.getenv("CALLBACK_INTERNAL_URL", "http://127.0.0.1:1455") + "/health", timeout=3)
+        health.raise_for_status()
+    except httpx.HTTPError:
+        raise HTTPException(503, "Local ChatGPT callback unavailable") from None
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"authorization_url": connections.start(user.id)}
+
+
+@app.post("/api/connections/chatgpt/refresh")
+def refresh_chatgpt(response: Response, user: User = Depends(current_user)):
+    try:
+        connections.refresh(user.id)
+    except AuthorizationFailure:
+        raise HTTPException(409, "ChatGPT reauthorization required") from None
+    response.headers["Cache-Control"] = "private, no-store"
+    return connections.status(user.id)
+
+
+@app.delete("/api/connections/chatgpt")
+def disconnect_chatgpt(response: Response, user: User = Depends(current_user)):
+    connections.disconnect(user.id)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {**connections.status(user.id), "remote_revocation_confirmed": False}
+
+
+@callback_app.get("/health")
+def callback_health():
+    return {"ready": True}
+
+
+@callback_app.get("/auth/callback")
+def chatgpt_callback(request: Request):
+    headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'none'"}
+    try:
+        if request.headers.get("host") != "127.0.0.1:1455":
+            raise AuthorizationFailure()
+        if len(request.query_params) != len(request.query_params.multi_items()):
+            raise AuthorizationFailure()
+        connections.callback(dict(request.query_params))
+    except AuthorizationFailure:
+        return RawResponse("Authorization failed. Return to Jobfinder and retry. / La autorización falló. Vuelve a Jobfinder e inténtalo de nuevo.", status_code=400, media_type="text/plain", headers=headers)
+    return RawResponse("Authorization verified. Return to Jobfinder and refresh connection status to check plan permission. / Autorización verificada. Vuelve a Jobfinder y actualiza el estado para comprobar los permisos del plan.", media_type="text/plain", headers=headers)
 
 
 class Credentials(BaseModel):
