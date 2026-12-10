@@ -3,18 +3,19 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import Cookie, Depends, FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.responses import Response as RawResponse
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession, sessionmaker
 
 from .adapters import LocalFileStore
-from .application import hash_password, store_pdf, verify_password
+from .application import extract_resume_text, hash_password, store_pdf, verify_password
 from .domain import InvalidPdf, MAX_PDF_BYTES
-from .models import Base, Resume, Session, User
+from .models import Base, Resume, SearchPreferences, Session, User
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./jobfinder.db")
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
@@ -49,6 +50,68 @@ class ProfileInput(BaseModel):
     country: str = Field(max_length=120)
     comments: str = Field(max_length=10000)
     instructions: str = Field(max_length=10000)
+
+
+class ContextResume(BaseModel):
+    id: int
+    filename: str
+    role: Literal["official", "supporting"]
+    status: Literal["available", "empty", "unavailable"]
+    text: str
+
+
+class PreferencesInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    modality: Literal["", "remote", "hybrid", "on-site"] = ""
+    city: str = Field(default="", max_length=120)
+    schedule: Literal["", "full-time", "hourly"] = ""
+    contract: Literal["", "permanent", "services"] = ""
+    language: Literal["", "spanish", "english"] = ""
+    threshold: int | None = Field(default=None, ge=0, le=100, strict=True)
+    expression: dict | None = None
+
+    @field_validator("expression")
+    @classmethod
+    def validate_expression(cls, value):
+        if value is None:
+            return None
+        stack = [(value, 1)]
+        count = 0
+        while stack:
+            node, depth = stack.pop()
+            count += 1
+            if count > 50 or depth > 5 or not isinstance(node, dict):
+                raise ValueError("Expression exceeds limits or contains an invalid node")
+            if node.get("type") == "tag":
+                if set(node) != {"type", "value"} or not isinstance(node["value"], str) or not node["value"].strip() or len(node["value"]) > 100:
+                    raise ValueError("Tags must contain 1 to 100 characters")
+            elif node.get("type") == "group":
+                if depth > 4:
+                    raise ValueError("Groups may have at most three nested levels")
+                if set(node) != {"type", "items", "operators"} or not isinstance(node["items"], list) or not isinstance(node["operators"], list):
+                    raise ValueError("Invalid group")
+                items, operators = node["items"], node["operators"]
+                if not items or len(operators) != len(items) - 1 or any(op not in ("AND", "OR") for op in operators):
+                    raise ValueError("Groups require items and an AND/OR operator between each pair")
+                stack.extend((item, depth + 1) for item in items)
+            else:
+                raise ValueError("Invalid expression node")
+        if value.get("type") != "group":
+            raise ValueError("Expression must be a group")
+        return value
+
+
+def preferences_for(user: User, db: DbSession) -> PreferencesInput:
+    record = db.get(SearchPreferences, user.id)
+    return PreferencesInput.model_validate_json(record.data) if record else PreferencesInput()
+
+
+class SearchContext(BaseModel):
+    country: str
+    comments: str
+    instructions: str
+    resumes: list[ContextResume]
+    preferences: PreferencesInput
 
 
 def profile(user: User):
@@ -96,6 +159,25 @@ def get_profile(user: User = Depends(current_user)):
     return profile(user)
 
 
+@app.get("/api/search-preferences", response_model=PreferencesInput)
+def get_preferences(response: Response, user: User = Depends(current_user), db: DbSession = Depends(db_session)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return preferences_for(user, db)
+
+
+@app.put("/api/search-preferences", response_model=PreferencesInput)
+def save_preferences(data: PreferencesInput, response: Response, user: User = Depends(current_user), db: DbSession = Depends(db_session)):
+    record = db.get(SearchPreferences, user.id)
+    if record is None:
+        record = SearchPreferences(user_id=user.id, data=data.model_dump_json())
+        db.add(record)
+    else:
+        record.data = data.model_dump_json()
+    db.commit()
+    response.headers["Cache-Control"] = "private, no-store"
+    return data
+
+
 @app.put("/api/profile")
 def update_profile(data: ProfileInput, user: User = Depends(current_user), db: DbSession = Depends(db_session)):
     user.country, user.comments, user.instructions = data.country, data.comments, data.instructions
@@ -119,6 +201,22 @@ def resume_data(resume: Resume, user: User):
 @app.get("/api/resumes")
 def list_resumes(user: User = Depends(current_user), db: DbSession = Depends(db_session)):
     return [resume_data(r, user) for r in db.scalars(select(Resume).where(Resume.owner_id == user.id).order_by(Resume.id))]
+
+
+@app.get("/api/search-context", response_model=SearchContext)
+def search_context(response: Response, user: User = Depends(current_user), db: DbSession = Depends(db_session)):
+    resumes = list(db.scalars(select(Resume).where(Resume.owner_id == user.id, Resume.status == "current").order_by(Resume.id)))
+    official = next((r for r in resumes if r.id == user.official_resume_id), None)
+    if official is None:
+        raise HTTPException(409, "An official resume is required")
+    response.headers["Cache-Control"] = "private, no-store"
+    items = []
+    for resume in [official] + [r for r in resumes if r.id != official.id]:
+        status, text = extract_resume_text(store, resume.storage_key)
+        items.append(ContextResume(id=resume.id, filename=resume.filename,
+                                   role="official" if resume.id == official.id else "supporting",
+                                   status=status, text=text))
+    return SearchContext(country=user.country, comments=user.comments, instructions=user.instructions, resumes=items, preferences=preferences_for(user, db))
 
 
 @app.post("/api/resumes", status_code=201)

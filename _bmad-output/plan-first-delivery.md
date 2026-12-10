@@ -59,6 +59,8 @@ Create the first end-to-end account and private profile: users register, sign in
 
 Implemented the first delivery. Backend API tests and the Angular production build passed. The implementer also reported three passing Angular tests. Docker engine and Compose were unavailable, so container startup and persistence across recreation remain unverified.
 
+Subsequent verification: Rancher Desktop with dockerd started the Compose services. An isolated test profile and a test PDF remained intact after recreating the containers with their volumes retained. The downloaded PDF matched the original bytes.
+
 ## Plan Change Log
 
 ## Review Triage Log
@@ -76,3 +78,5 @@ Run backend and frontend tests and builds using the scripts actually created. Ru
 El objetivo es permitir que cada persona cree una cuenta, inicie sesión, mantenga un perfil privado, suba PDF y seleccione explícitamente una hoja de vida oficial. Se permite crear la cuenta sin CV; se conservará como máximo uno oficial a la vez. Los datos y archivos deben persistir mientras se conserven los volúmenes.
 
 El trabajo incluye backend FastAPI, frontend Angular, PostgreSQL, Docker Compose, pruebas relevantes y documentación bilingüe. La búsqueda, la IA, las ofertas guardadas, el intercambio y la migración quedan fuera de esta entrega. Se verificará el aislamiento entre usuarios y la persistencia, y se informará cualquier limitación del entorno.
+
+Verificación posterior: Rancher Desktop con dockerd inició los servicios de Compose. Un perfil y un PDF de prueba se conservaron tras recrear los contenedores manteniendo sus volúmenes. El PDF descargado coincidió byte por byte con el original.
