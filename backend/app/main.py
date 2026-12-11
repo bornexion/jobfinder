@@ -1,6 +1,7 @@
 import hashlib
 import os
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -17,6 +18,7 @@ from .application import extract_resume_text, hash_password, store_pdf, verify_p
 from .domain import InvalidPdf, MAX_PDF_BYTES
 from .models import Base, Resume, SearchPreferences, Session, User
 from .chatgpt import AuthorizationFailure, ChatGPTConnections, ConnectionBusy, InferenceFailure
+from .job_search import MAX_CONTEXT, SearchRequest, build_prompt, classify
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./jobfinder.db")
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
@@ -43,7 +45,7 @@ async def callback_busy(request: Request, error: ConnectionBusy):
 @app.middleware("http")
 async def private_connection_responses(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path.startswith("/api/connections/"):
+    if request.url.path.startswith("/api/connections/") or request.url.path == '/api/job-search':
         response.headers["Cache-Control"] = "private, no-store"
     return response
 
@@ -61,7 +63,7 @@ def inference_operation(operation):
     try:
         return operation()
     except InferenceFailure as error:
-        status = 409 if error.code in ("authorization_required", "plan_permission_required", "access_expired", "model_required", "model_unavailable", "test_in_progress") else 502
+        status = 409 if error.code in ("authorization_required", "plan_permission_required", "access_expired", "model_required", "model_unavailable", "test_in_progress", "search_in_progress") else 502
         raise HTTPException(status, error.code) from None
 
 
@@ -315,18 +317,49 @@ def list_resumes(user: User = Depends(current_user), db: DbSession = Depends(db_
 
 @app.get("/api/search-context", response_model=SearchContext)
 def search_context(response: Response, user: User = Depends(current_user), db: DbSession = Depends(db_session)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return assemble_search_context(user, db)
+
+
+def assemble_search_context(user: User, db: DbSession, bounded=False):
     resumes = list(db.scalars(select(Resume).where(Resume.owner_id == user.id, Resume.status == "current").order_by(Resume.id)))
     official = next((r for r in resumes if r.id == user.official_resume_id), None)
     if official is None:
-        raise HTTPException(409, "An official resume is required")
-    response.headers["Cache-Control"] = "private, no-store"
+        raise HTTPException(409, 'official_resume_required' if bounded else "An official resume is required")
     items = []
+    deadline = time.monotonic() + 25
+    length = 0
     for resume in [official] + [r for r in resumes if r.id != official.id]:
+        if bounded and time.monotonic() > deadline:
+            raise HTTPException(409, 'context_limit')
         status, text = extract_resume_text(store, resume.storage_key)
+        length += len(text)
+        if bounded and length > MAX_CONTEXT:
+            raise HTTPException(409, 'context_limit')
         items.append(ContextResume(id=resume.id, filename=resume.filename,
                                    role="official" if resume.id == official.id else "supporting",
                                    status=status, text=text))
     return SearchContext(country=user.country, comments=user.comments, instructions=user.instructions, resumes=items, preferences=preferences_for(user, db))
+
+
+@app.post('/api/job-search')
+def job_search(body: SearchRequest, user: User = Depends(current_user), db: DbSession = Depends(db_session)):
+    if not user.country.strip():
+        raise HTTPException(409, 'country_required')
+    if not user.official_resume_id:
+        raise HTTPException(409, 'official_resume_required')
+    context = assemble_search_context(user, db, bounded=True)
+    if context.resumes[0].status != 'available' or not context.resumes[0].text.strip():
+        raise HTTPException(409, 'official_resume_unreadable')
+    try:
+        prompt = build_prompt(context.model_dump(), body)
+    except ValueError:
+        raise HTTPException(409, 'context_limit') from None
+    output, sources = inference_operation(lambda: connections.search(user.id, prompt))
+    try:
+        return classify(output, sources, context.model_dump(), body)
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(502, 'invalid_provider_data') from None
 
 
 @app.post("/api/resumes", status_code=201)

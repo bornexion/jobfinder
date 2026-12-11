@@ -5,6 +5,72 @@ import { provideHttpClientTesting, HttpTestingController } from '@angular/common
 import { AppComponent } from './app';
 
 describe('AppComponent', () => {
+  it('submits explicit web and link searches, blocks duplicates and renders safe source evidence and uncertainty', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const fixture = TestBed.createComponent(AppComponent), app = fixture.componentInstance;
+    const http = TestBed.inject(HttpTestingController);
+    app.profile = {email: 'user@example.com', country: 'Colombia', comments: '', instructions: '', official_resume_id: 1};
+    fixture.detectChanges(); http.expectOne('/api/profile').flush({}, {status: 401, statusText: 'Unauthorized'});
+    expect(fixture.nativeElement.querySelector('#search-heading').textContent).toContain('Search jobs');
+    http.expectNone('/api/job-search');
+    app.searchInstructions = 'Remote only'; app.searchJobs(); app.searchJobs();
+    const request = http.expectOne('/api/job-search');
+    expect(request.request.body).toEqual({mode: 'web', urls: [], instructions: 'Remote only'});
+    request.flush({opportunities: [{title: '<img src=x onerror=alert(1)>', url: 'https://example.com/job', evidence: '<script>secret</script>', score: 82, matches: ['Angular'], gaps: ['Salary unknown'], eligibility: 'unknown', criteria: 'unknown', consulted_at: '2026-12-10T13:00:00Z', currency: 'unconfirmed'}, {title: 'Unsafe', url: 'javascript:alert(1)'}], inaccessible_urls: ['https://www.linkedin.com/posts/test'], warnings: ['Limited evidence']});
+    fixture.detectChanges();
+    const card = fixture.nativeElement.querySelector('.opportunity');
+    expect(card.querySelector('a').getAttribute('href')).toBe('https://example.com/job');
+    expect(card.querySelector('a').getAttribute('target')).toBe('_blank');
+    expect(card.querySelector('a').getAttribute('rel')).toContain('noopener');
+    expect(card.textContent).toContain('<img'); expect(card.querySelector('img')).toBeNull(); expect(card.querySelector('script')).toBeNull();
+    expect(card.textContent).toContain('Country eligibility unconfirmed'); expect(card.textContent).toContain('Mandatory criteria unconfirmed');
+    expect(card.textContent).toContain('Currency unconfirmed'); expect(card.textContent).toContain('2026-12-10 13:00:00');
+    expect(fixture.nativeElement.querySelectorAll('.opportunity').length).toBe(1);
+    app.lang = 'es'; fixture.detectChanges(); expect(card.textContent).toContain('Vigencia no confirmada');
+    app.searchMode = 'links'; app.searchUrls = 'https://www.linkedin.com/posts/test\nhttps://example.com/jobs'; app.searchJobs();
+    const links = http.expectOne('/api/job-search'); expect(links.request.body.urls.length).toBe(2);
+    links.flush({opportunities: [], inaccessible_urls: ['https://www.linkedin.com/posts/test'], warnings: []});
+    fixture.detectChanges(); expect(fixture.nativeElement.textContent).toContain('Ninguna oportunidad'); expect(fixture.nativeElement.textContent).toContain('Lectura de páginas sin confirmar'); expect(fixture.nativeElement.textContent).toContain('Los fragmentos indexados no demuestran');
+    http.verify();
+  });
+
+  it('validates link count, protocols and credentials before submitting search', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const app = TestBed.createComponent(AppComponent).componentInstance, http = TestBed.inject(HttpTestingController);
+    app.profile = {email: 'user@example.com', country: 'Colombia', comments: '', instructions: '', official_resume_id: 1}; app.searchMode = 'links';
+    for (const urls of ['', 'javascript:alert(1)', 'https://user:secret@example.com/job', Array(11).fill('https://example.com/job').join('\n')]) {
+      app.searchUrls = urls; app.searchJobs(); expect(app.jobSearchError).toContain('1–10'); http.expectNone('/api/job-search');
+    }
+    http.verify();
+  });
+
+  it('discards search responses after logout, connection changes and saved profile changes', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const app = TestBed.createComponent(AppComponent).componentInstance, http = TestBed.inject(HttpTestingController);
+    const profile = {email: 'user@example.com', country: 'Colombia', comments: '', instructions: '', official_resume_id: 1};
+    const result = {opportunities: [], inaccessible_urls: [], warnings: ['private old response']};
+    app.profile = profile; app.searchInstructions = 'private draft'; app.searchUrls = 'https://example.com'; app.searchJobs(); const old = http.expectOne('/api/job-search');
+    app.logout(); http.expectOne('/api/logout').flush({}); old.flush(result);
+    expect(app.jobResults).toBeNull(); expect(app.searchInstructions).toBe(''); expect(app.searchUrls).toBe('');
+    app.profile = profile; app.searchJobs(); const disconnected = http.expectOne('/api/job-search');
+    app.connectionAction('disconnect'); http.expectOne('/api/connections/chatgpt').flush({connected: false}); disconnected.flush(result);
+    expect(app.jobResults).toBeNull();
+    app.searchJobs(); const changed = http.expectOne('/api/job-search'); app.save(); http.expectOne('/api/profile').flush(profile); changed.flush(result);
+    expect(app.jobResults).toBeNull(); expect(app.jobSearchBusy).toBeFalse(); http.verify();
+  });
+
+  it('shows actionable bilingual prerequisite failures and hides raw provider errors', () => {
+    TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
+    const app = TestBed.createComponent(AppComponent).componentInstance, http = TestBed.inject(HttpTestingController);
+    app.profile = {email: 'user@example.com', country: '', comments: '', instructions: '', official_resume_id: null};
+    const checks = [['country_required', 'country'], ['official_resume_required', 'official resume'], ['official_resume_unreadable', 'readable text'], ['context_limit', 'limits'], ['model_required', 'model'], ['authorization_required', 'Authorize'], ['search_in_progress', 'already running']];
+    for (const [detail, message] of checks) {
+      app.searchJobs(); http.expectOne('/api/job-search').flush({detail}, {status: 409, statusText: 'Conflict'}); expect(app.jobSearchError).toContain(message); expect(app.jobSearchBusy).toBeFalse();
+    }
+    app.lang = 'es'; app.searchJobs(); http.expectOne('/api/job-search').flush({detail: 'country_required'}, {status: 409, statusText: 'Conflict'}); expect(app.jobSearchError).toContain('país');
+    app.searchJobs(); http.expectOne('/api/job-search').flush({detail: 'token private data'}, {status: 502, statusText: 'Failure'}); expect(app.jobSearchError).toContain('no se completó'); expect(app.jobSearchError).not.toContain('token');
+    http.verify();
+  });
   it('offers bilingual retry recovery when another connection operation is busy', () => {
     TestBed.configureTestingModule({imports: [AppComponent], providers: [provideHttpClient(), provideHttpClientTesting()]});
     const app = TestBed.createComponent(AppComponent).componentInstance;

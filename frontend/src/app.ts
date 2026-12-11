@@ -13,10 +13,55 @@ interface Tag { type: 'tag'; value: string; }
 interface Group { type: 'group'; items: (Tag | Group)[]; operators: ('AND' | 'OR')[]; }
 interface Preferences { modality: string; city: string; schedule: string; contract: string; language: string; threshold: number | null; expression: Group | null; }
 interface SearchContext { country: string; comments: string; instructions: string; resumes: ContextResume[]; preferences: Preferences; }
+interface Opportunity { title: string; url: string; evidence: string; score: number; matches: string[]; gaps: string[]; eligibility: 'matched' | 'unknown'; criteria: 'matched' | 'unknown'; consulted_at: string; currency: 'unconfirmed'; }
+interface JobSearchResult { opportunities: Opportunity[]; inaccessible_urls: string[]; warnings: string[]; }
 const emptyPreferences = (): Preferences => ({modality: '', city: '', schedule: '', contract: '', language: '', threshold: null, expression: null});
 
 @Component({selector: 'app-root', standalone: true, imports: [CommonModule, FormsModule], templateUrl: './app.html'})
 export class AppComponent implements OnInit {
+  searchMode: 'web' | 'links' = 'web';
+  searchUrls = ''; searchInstructions = ''; jobSearchBusy = false; jobSearchCompleted = false; jobSearchError = '';
+  jobResults: JobSearchResult | null = null;
+  private jobSearchVersion = 0;
+  private clearJobSearch(): void { this.jobSearchVersion++; this.jobSearchBusy = false; this.jobSearchCompleted = false; this.jobSearchError = ''; this.jobResults = null; }
+  safeSourceUrl(value: string): boolean {
+    try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password; } catch { return false; }
+  }
+  searchJobs(): void {
+    if (!this.profile || this.jobSearchBusy || this.inferenceBusy || this.connectionBusy) return;
+    this.clearJobSearch();
+    const urls = this.searchMode === 'links' ? this.searchUrls.split(/\r?\n/).map(url => url.trim()).filter(Boolean) : [];
+    if (this.searchMode === 'links' && (!urls.length || urls.length > 10 || urls.some(url => !this.safeSourceUrl(url)))) {
+      this.jobSearchError = this.t('Enter 1–10 public HTTP(S) links, one per line, without credentials.', 'Escribe de 1 a 10 enlaces públicos HTTP(S), uno por línea y sin credenciales.'); return;
+    }
+    const account = this.accountVersion, connection = this.connectionVersion, version = this.jobSearchVersion;
+    this.jobSearchBusy = true;
+    const current = () => account === this.accountVersion && connection === this.connectionVersion && version === this.jobSearchVersion;
+    this.http.post<JobSearchResult>('/api/job-search', {mode: this.searchMode, urls, instructions: this.searchInstructions}).subscribe({next: result => {
+      if (!current()) return;
+      this.jobSearchBusy = false; this.jobSearchCompleted = true;
+      this.jobResults = {...result, opportunities: result.opportunities.filter(item => this.safeSourceUrl(item.url))};
+    }, error: (e: HttpErrorResponse) => {
+      if (!current()) return;
+      this.jobSearchBusy = false;
+      const errors: Record<string, [string, string]> = {
+        country_required: ['Save your country of residence in Profile context first.', 'Guarda primero tu país de residencia en Contexto del perfil.'],
+        official_resume_required: ['Upload and select an official resume first.', 'Sube y elige primero una hoja de vida oficial.'],
+        official_resume_unreadable: ['Your official resume needs readable text. Upload a text-based PDF or apply OCR first.', 'Tu hoja de vida oficial necesita texto legible. Sube un PDF con texto o aplica OCR primero.'],
+        context_limit: ['Saved context exceeds search limits. Reduce notes or supporting resumes and retry.', 'El contexto guardado supera los límites. Reduce las notas o los CV adicionales y reintenta.'],
+        authorization_required: ['Authorize ChatGPT in the connection section below.', 'Autoriza ChatGPT en la sección de conexión de abajo.'],
+        access_expired: ['Access expired. Renew ChatGPT access below and retry.', 'El acceso venció. Renueva el acceso a ChatGPT abajo y reintenta.'],
+        plan_permission_required: ['Authorize permission to use your ChatGPT plan below.', 'Autoriza abajo el permiso para usar tu plan de ChatGPT.'],
+        model_required: ['Load the model catalog and select a model below.', 'Carga el catálogo de modelos y selecciona un modelo abajo.'],
+        model_unavailable: ['Model unavailable. Reload the model catalog below.', 'Modelo no disponible. Recarga el catálogo de modelos abajo.'],
+        usage_or_permission_denied: ['Account usage or permission denied. Check your ChatGPT settings and limits.', 'Uso o permiso de la cuenta rechazado. Revisa la configuración y los límites de ChatGPT.'],
+        search_in_progress: ['A search is already running. Wait before retrying.', 'Ya hay una búsqueda en curso. Espera antes de reintentar.'],
+        connection_busy: ['Another connection operation is running. Wait and retry.', 'Otra operación de conexión está en curso. Espera y reintenta.'],
+        web_search_unavailable: ['Web search is unavailable for this model or account. Choose another eligible model.', 'La búsqueda web no está disponible para este modelo o cuenta. Elige otro modelo elegible.']
+      };
+      this.jobSearchError = this.t(...(errors[e.error?.detail] || (e.status === 422 ? ['Check the public links and supplementary instructions (up to 10,000 characters).', 'Revisa los enlaces públicos y las instrucciones adicionales (hasta 10.000 caracteres).'] : ['Search did not complete. Check account access and retry. No results were generated.', 'La búsqueda no se completó. Revisa el acceso a la cuenta y reintenta. No se generaron resultados.'])));
+    }});
+  }
   @ViewChild('fileInput') fileInput?: ElementRef<HTMLInputElement>;
   lang: 'en' | 'es' = 'en';
   profile: Profile | null = null;
@@ -33,10 +78,11 @@ export class AppComponent implements OnInit {
   selectedModel = ''; modelsLoaded = false; inferenceBusy = false;
   inferenceOutput = ''; inferenceError = ''; inferenceCompleted = false;
   private inferenceVersion = 0;
-  private clearInference(): void { this.inferenceVersion++; this.models = []; this.selectedModel = ''; this.modelsLoaded = false; this.inferenceBusy = false; this.inferenceOutput = ''; this.inferenceError = ''; this.inferenceCompleted = false; }
-  private clearConnection(): void { this.clearInference(); this.connectionVersion++; this.connection = null; this.connectionBusy = false; this.authorizationUrl = ''; this.connectionNotice = false; }
+  private clearInference(): void { this.clearJobSearch(); this.inferenceVersion++; this.models = []; this.selectedModel = ''; this.modelsLoaded = false; this.inferenceBusy = false; this.inferenceOutput = ''; this.inferenceError = ''; this.inferenceCompleted = false; }
+  private clearConnection(): void { this.clearInference(); this.searchUrls = ''; this.searchInstructions = ''; this.searchMode = 'web'; this.connectionVersion++; this.connection = null; this.connectionBusy = false; this.authorizationUrl = ''; this.connectionNotice = false; }
   inferenceAction(action: 'models' | 'select' | 'test', model = ''): void {
     if (this.inferenceBusy || this.connectionBusy || !this.connection?.connected) return;
+    this.clearJobSearch();
     const account = this.accountVersion, connection = this.connectionVersion, version = ++this.inferenceVersion;
     this.inferenceBusy = true; this.inferenceOutput = ''; this.inferenceError = ''; this.inferenceCompleted = false;
     const base = '/api/connections/chatgpt';
@@ -94,7 +140,7 @@ export class AppComponent implements OnInit {
   searchContext: SearchContext | null = null;
   contextLoading = false;
   private contextVersion = 0;
-  private invalidateContext(): void { this.contextVersion++; this.searchContext = null; this.contextLoading = false; }
+  private invalidateContext(): void { this.clearJobSearch(); this.contextVersion++; this.searchContext = null; this.contextLoading = false; }
   email = ''; password = ''; message = ''; error = ''; selectedFile: File | null = null;
   constructor(private http: HttpClient) {}
   t(en: string, es: string): string { return this.lang === 'en' ? en : es; }

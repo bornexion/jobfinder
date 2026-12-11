@@ -74,20 +74,34 @@ class OpenAIPlanProvider:
         return visible
 
     def test_inference(self, access_token: str, model: str) -> str:
-        deadline = time.monotonic() + 45
+        return self._stream(access_token, model, TEST_PROMPT)[0]
+
+    def search(self, access_token: str, model: str, prompt: str) -> tuple[str, set[str]]:
+        return self._stream(access_token, model, prompt, search=True)
+
+    def _stream(self, access_token: str, model: str, prompt: str, search=False) -> tuple[str, set[str]]:
+        deadline = time.monotonic() + (60 if search else 45)
         output, buffer, size = "", "", 0
+        from .job_search import SearchProvenance
+        sources = SearchProvenance()
+        web_used = False
         event_data = []
         decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        payload = {"model": model, "input": [{"role": "user", "content": prompt}], "store": False, "stream": True}
+        if search:
+            rules, data = prompt.split('DATA:\n', 1)
+            payload['input'] = [{'role': 'developer', 'content': rules}, {'role': 'user', 'content': data}]
+            payload.update(tools=[{"type": "web_search"}], include=["web_search_call.action.sources"], tool_choice="required")
         with httpx.Client(timeout=10, follow_redirects=False) as client:
             with client.stream("POST", f"{RESOURCE}/responses", headers={"Authorization": f"Bearer {access_token}"},
-                               json={"model": model, "input": [{"role": "user", "content": TEST_PROMPT}], "store": False, "stream": True}) as response:
+                               json=payload) as response:
                 response.raise_for_status()
                 if "text/event-stream" not in response.headers.get("content-type", ""):
                     raise InferenceFailure("invalid_provider_data")
                 # Parse SSE at blank lines, including multi-line data and CRLF framing.
                 for chunk in response.iter_bytes():
                     size += len(chunk)
-                    if size > MAX_STREAM_BYTES or time.monotonic() > deadline:
+                    if size > (1048576 if search else MAX_STREAM_BYTES) or time.monotonic() > deadline:
                         raise InferenceFailure("response_limit")
                     buffer += decoder.decode(chunk)
                     while "\n" in buffer:
@@ -106,12 +120,40 @@ class OpenAIPlanProvider:
                                 if not isinstance(event.get("delta"), str):
                                     raise InferenceFailure("invalid_provider_data")
                                 output += event["delta"]
-                                if len(output) > MAX_OUTPUT_CHARS:
+                                if len(output) > (65536 if search else MAX_OUTPUT_CHARS):
                                     raise InferenceFailure("response_limit")
                             if kind == "response.completed":
                                 if not output.strip() or not isinstance(event.get("response"), dict) or event["response"].get("status") != "completed":
                                     raise InferenceFailure("invalid_provider_data")
-                                return output
+                                if search:
+                                    items = event['response'].get('output', [])
+                                    if not isinstance(items, list):
+                                        raise InferenceFailure('invalid_provider_data')
+                                    for item in items:
+                                        if not isinstance(item, dict):
+                                            raise InferenceFailure('invalid_provider_data')
+                                        if item.get('type') == 'web_search_call' and item.get('status') == 'completed':
+                                            web_used = True
+                                            action = item.get('action') or {}
+                                            if action.get('type') == 'open_page' and isinstance(action.get('url'), str) and not action.get('error') and not item.get('error'):
+                                                sources.record(action['url'], opened=True)
+                                            for source in action.get('sources', []):
+                                                if isinstance(source, dict) and isinstance(source.get('url'), str):
+                                                    try:
+                                                        sources.record(source['url'])
+                                                    except ValueError:
+                                                        pass
+                                        if item.get('type') == 'message':
+                                            for content in item.get('content', []):
+                                                for citation in content.get('annotations', []):
+                                                    if citation.get('type') == 'url_citation':
+                                                        try:
+                                                            sources.record(citation['url'])
+                                                        except (ValueError, KeyError):
+                                                            pass
+                                    if not web_used:
+                                        raise InferenceFailure('web_search_unavailable')
+                                return output, sources
         raise InferenceFailure("stream_interrupted")
 
     def exchange(self, fields: dict) -> dict:
@@ -327,7 +369,7 @@ class ChatGPTConnections:
         if data.get("expires", 0) <= time.time():
             raise InferenceFailure("access_expired")
 
-    def _operation(self, user_id, operation, model=None):
+    def _operation(self, user_id, operation, model=None, prompt=None):
         failure = None
         result = None
         with self._record(user_id) as (data, _):
@@ -341,12 +383,15 @@ class ChatGPTConnections:
                     if model not in available:
                         raise InferenceFailure("model_unavailable")
                     data["selected_model"] = model
-                if operation == "test":
+                if operation in ("test", "search"):
                     selected = data.get("selected_model")
                     if not selected:
                         raise InferenceFailure("model_required")
                     self._usable(data)
-                    result = {"model": selected, "output": self.provider.test_inference(data["access_token"], selected), "completed": True}
+                    if operation == 'search':
+                        result = self.provider.search(data['access_token'], selected, prompt)
+                    else:
+                        result = {"model": selected, "output": self.provider.test_inference(data["access_token"], selected), "completed": True}
                 else:
                     result = {"models": models, "selected_model": data.get("selected_model")}
             except InferenceFailure as error:
@@ -380,3 +425,11 @@ class ChatGPTConnections:
                 return self._operation(user_id, "test")
         except Timeout:
             raise InferenceFailure("test_in_progress") from None
+
+    def search(self, user_id, prompt):
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            with FileLock(str(self.directory / f'inference-{user_id}.lock'), timeout=0):
+                return self._operation(user_id, 'search', prompt=prompt)
+        except Timeout:
+            raise InferenceFailure('search_in_progress') from None
