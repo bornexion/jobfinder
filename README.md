@@ -18,6 +18,8 @@ There is no saving, sharing, search history, scheduled search, job application o
 
 ## Run locally
 
+Provider streams may omit `Content-Type`. The app still validates SSE framing, typed events, response limits and `response.completed` before success; it rejects explicitly incompatible media types. Completed output-item events retain web sources when the final response snapshot omits them, with a 128-item bound. Missing headers or sparse snapshots do not permit partial text or non-SSE bodies to become successful results.
+
 Install Docker with Compose and start the engine. From the repository root run `docker compose up --build`, then open http://localhost:8080. Register, then sign in. Upload PDFs up to 10 MB and use **Make official** to select one. The default database password is for local development only. For a different local password, set `POSTGRES_PASSWORD` before first startup; use URL-safe characters. A changed password does not update an existing PostgreSQL volume automatically.
 
 The application binds to localhost and uses an HTTP-only, same-site session cookie. This configuration is intended for local use. Before exposing it to a network, configure HTTPS, secure cookies (`COOKIE_SECURE=true` on the backend), restricted access, strong database credentials, and production security controls.
@@ -65,6 +67,8 @@ Solo se muestran URLs presentes en fuentes o citas de la herramienta web complet
 No se incluyen guardado, intercambio, historial, programación, postulación ni otros proveedores. Las pruebas simulan el transporte; verificar disponibilidad y calidad real requiere que el usuario envíe explícitamente una búsqueda. Consulta [fuentes web](https://developers.openai.com/api/docs/guides/tools-web-search) y [limitaciones del plan](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
 
 ## Inicio local
+
+El proveedor puede omitir `Content-Type`. La app sigue validando el formato SSE, los tipos de eventos, los límites y `response.completed` antes de declarar éxito; rechaza tipos de contenido explícitamente incompatibles. Los eventos de elementos completados conservan las fuentes web cuando el resumen final las omite, con un máximo de 128 elementos. La ausencia del encabezado o un resumen reducido no convierten texto parcial ni contenido ajeno a SSE en resultados exitosos.
 
 Instala Docker con Compose e inicia el motor. Desde la raíz ejecuta `docker compose up --build` y abre http://localhost:8080. Regístrate e inicia sesión. Sube archivos PDF de hasta 10 MB y usa **Elegir como oficial**. La contraseña predeterminada de la base de datos es solo para desarrollo local. Para cambiarla, define `POSTGRES_PASSWORD` antes del primer inicio con caracteres seguros para URL. Cambiarla no actualiza automáticamente un volumen existente de PostgreSQL.
 

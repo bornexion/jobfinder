@@ -86,6 +86,7 @@ class OpenAIPlanProvider:
         from .job_search import SearchProvenance
         sources = SearchProvenance()
         web_used = False
+        completed_items = []
         event_data = []
         decoder = codecs.getincrementaldecoder("utf-8")("strict")
         payload = {"model": model, "input": [{"role": "user", "content": prompt}], "store": False, "stream": True}
@@ -97,7 +98,8 @@ class OpenAIPlanProvider:
             with client.stream("POST", f"{RESOURCE}/responses", headers={"Authorization": f"Bearer {access_token}"},
                                json=payload) as response:
                 response.raise_for_status()
-                if "text/event-stream" not in response.headers.get("content-type", ""):
+                content_type = response.headers.get("content-type")
+                if content_type is not None and content_type.split(";", 1)[0].strip().lower() != "text/event-stream":
                     raise InferenceFailure("invalid_provider_data")
                 # Parse SSE at blank lines, including multi-line data and CRLF framing.
                 for chunk in response.iter_bytes():
@@ -117,6 +119,12 @@ class OpenAIPlanProvider:
                             kind = event["type"]
                             if kind in ("response.failed", "response.incomplete", "error"):
                                 raise InferenceFailure("inference_failed")
+                            if search and kind == "response.output_item.done":
+                                if not isinstance(event.get("item"), dict):
+                                    raise InferenceFailure("invalid_provider_data")
+                                completed_items.append(event["item"])
+                                if len(completed_items) > 128:
+                                    raise InferenceFailure("response_limit")
                             if kind == "response.output_text.delta":
                                 if not isinstance(event.get("delta"), str):
                                     raise InferenceFailure("invalid_provider_data")
@@ -130,6 +138,7 @@ class OpenAIPlanProvider:
                                     items = event['response'].get('output', [])
                                     if not isinstance(items, list):
                                         raise InferenceFailure('invalid_provider_data')
+                                    items = completed_items + items
                                     for item in items:
                                         if not isinstance(item, dict):
                                             raise InferenceFailure('invalid_provider_data')

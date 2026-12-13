@@ -466,6 +466,32 @@ def test_expiry_during_catalog_prevents_inference_post(client, oauth, monkeypatc
     assert [request.url.path for request in provider['requests']] == ['/v1/models']
 
 
+@pytest.mark.parametrize('content_type, accepted', [(None, True), ('Text/Event-Stream; charset=utf-8', True), ('application/json', False), ('text/html', False), ('', False), ('; charset=utf-8', False)])
+def test_stream_content_type_is_optional_but_explicit_types_are_checked(monkeypatch, content_type, accepted):
+    from app.chatgpt import InferenceFailure
+    original = httpx.Client
+    body = 'data: {"type":"response.output_text.delta","delta":"Hello"}\n\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+    headers = {} if content_type is None else {'content-type': content_type}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body.encode(), headers=headers))
+    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: original(transport=transport, **kwargs))
+    if accepted:
+        assert OpenAIPlanProvider().test_inference('test-secret', 'model') == 'Hello'
+    else:
+        with pytest.raises(InferenceFailure) as error:
+            OpenAIPlanProvider().test_inference('test-secret', 'model')
+        assert error.value.code == 'invalid_provider_data'
+
+
+@pytest.mark.parametrize('body', [b'<html>Error</html>', b'{"status":"completed","output":[]}', b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n', b'data: {"type":"response.failed"}\n\n'])
+def test_missing_content_type_never_bypasses_sse_completion(monkeypatch, body):
+    from app.chatgpt import InferenceFailure
+    original = httpx.Client
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: original(transport=transport, **kwargs))
+    with pytest.raises(InferenceFailure):
+        OpenAIPlanProvider().test_inference('test-secret', 'model')
+
+
 @pytest.mark.parametrize('padding, accepted', [(300000, True), (934907, True), (2 * 1024 * 1024, False)])
 def test_catalog_uses_independent_bounded_limit(monkeypatch, padding, accepted):
     from app.chatgpt import InferenceFailure

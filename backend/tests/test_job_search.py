@@ -102,6 +102,23 @@ def test_missing_official_and_connection_never_infer(client, oauth, monkeypatch)
     assert not provider.get('requests')
 
 
+@pytest.mark.parametrize('ending', ['completed', 'failed', 'missing'])
+def test_search_preserves_done_item_sources_with_sparse_terminal_response(client, oauth, ending):
+    _, provider = ready(client, oauth)
+    web_item = {'type': 'web_search_call', 'status': 'completed', 'action': {'type': 'search', 'sources': [{'url': URL}]}}
+    events = [{'type': 'response.output_item.done', 'item': web_item},
+              {'type': 'response.output_text.delta', 'delta': json.dumps({'opportunities': [candidate()], 'inaccessible_urls': []})}]
+    if ending != 'missing':
+        events.append({'type': 'response.' + ending, 'response': {'status': ending, 'output': []}})
+    provider['stream'] = ''.join('data: ' + json.dumps(event) + '\n\n' for event in events)
+    response = client.post('/api/job-search', json={})
+    if ending == 'completed':
+        assert response.status_code == 200
+        assert response.json()['opportunities'][0]['url'] == URL
+    else:
+        assert response.status_code == 502 and URL not in response.text
+
+
 def test_provenance_partial_stream_and_unsupported_search(client, oauth):
     _, provider = ready(client, oauth)
     for data in [stream([candidate()], web=False), stream([candidate()], ending=False), 'data: invalid\n\n']:
