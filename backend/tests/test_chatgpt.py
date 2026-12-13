@@ -466,6 +466,22 @@ def test_expiry_during_catalog_prevents_inference_post(client, oauth, monkeypatc
     assert [request.url.path for request in provider['requests']] == ['/v1/models']
 
 
+@pytest.mark.parametrize('padding, accepted', [(300000, True), (934907, True), (2 * 1024 * 1024, False)])
+def test_catalog_uses_independent_bounded_limit(monkeypatch, padding, accepted):
+    from app.chatgpt import InferenceFailure
+    original = httpx.Client
+    payload = {'models': [{'visibility': 'list', 'slug': 'model', 'display_name': 'Model',
+                           'provider_metadata': 'x' * padding}]}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: original(transport=transport, **kwargs))
+    if accepted:
+        assert OpenAIPlanProvider().catalog('test-secret') == [{'slug': 'model', 'display_name': 'Model'}]
+    else:
+        with pytest.raises(InferenceFailure) as error:
+            OpenAIPlanProvider().catalog('test-secret')
+        assert error.value.code == 'invalid_provider_data'
+
+
 def test_catalog_deadline_includes_request_and_headers(monkeypatch):
     import app.chatgpt as chatgpt_module
     from app.chatgpt import InferenceFailure

@@ -29,6 +29,7 @@ SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.use
 REQUIRED = {"resource.invoke", "chatgpt.tokens.use.direct"}
 TEST_PROMPT = "Say exactly: Hello, world!"
 MAX_STREAM_BYTES = 262144
+MAX_CATALOG_BYTES = 2 * 1024 * 1024
 MAX_OUTPUT_CHARS = 4096
 RECORD_LOCK_TIMEOUT = 1
 
@@ -55,7 +56,7 @@ class OpenAIPlanProvider:
                 raw = bytearray()
                 for chunk in response.iter_bytes():
                     raw.extend(chunk)
-                    if len(raw) > MAX_STREAM_BYTES or time.monotonic() > deadline:
+                    if len(raw) > MAX_CATALOG_BYTES or time.monotonic() > deadline:
                         raise InferenceFailure("invalid_provider_data")
         models = json.loads(raw)["models"]
         if not isinstance(models, list):
